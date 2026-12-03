@@ -66,6 +66,8 @@ http.createServer((req, res) => {
   if (req.method === 'OPTIONS') { res.writeHead(204, ch); return res.end(); }
   const q = req.url.indexOf('?');
   const qs = q < 0 ? '' : req.url.slice(q + 1);
+  // health check платформы: запрос без ?url= (например / или /healthz) отвечает 200
+  if (!/(?:^|&)url=/.test(qs)) { res.writeHead(200, Object.assign({ 'content-type': 'text/plain; charset=utf-8' }, ch)); return res.end('ok'); }
   const km = /(?:^|&)key=([^&]*)/.exec(qs);
   let given = ''; try { given = km ? decodeURIComponent(km[1]) : ''; } catch (e) { }
   if (!keyOk(given)) { res.writeHead(403, ch); return res.end('forbidden'); }
