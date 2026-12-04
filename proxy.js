@@ -9,11 +9,13 @@ const crypto = require('crypto');
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const KEY = process.env.KEY || '';
-const HOSTS = (process.env.HOSTS || 'xhamster.com').split(',').map(s => s.trim()).filter(Boolean); // разрешённые домены (с поддоменами)
+const HOSTS = (process.env.HOSTS || 'xhamster.com,pornhub.com,phncdn.com,redtube.com,rdtcdn.com').split(',').map(s => s.trim()).filter(Boolean); // разрешённые домены (с поддоменами)
 const MAX_BODY = 5 * 1024 * 1024; // больше 5 МБ не буферизуем (страницы списков ~1-2 МБ)
 const MAX_ACTIVE = parseInt(process.env.MAX_ACTIVE || '8', 10);
+const MAX_ACTIVE_IMG = parseInt(process.env.MAX_ACTIVE_IMG || '40', 10); // сетка превью = десятки параллельных запросов, отдельный лимит
 const BAD_HDR = /^(host|connection|content-length|transfer-encoding|upgrade|te|proxy-.*|x-forwarded-.*|forwarded)$/;
-let active = 0;
+let active = 0, activeImg = 0;
+const IMG_HOST = /(^|\.)(phncdn|rdtcdn)\.com$/; // CDN превью: отдаём как есть, с настоящим кодом ответа
 const RETRY = [403, 429, 500, 502, 503, 504];
 const UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
 
@@ -77,13 +79,18 @@ http.createServer((req, res) => {
 
   const h = { 'user-agent': UA, 'accept': req.headers['accept'] || '*/*', 'accept-language': req.headers['accept-language'] || 'ru-RU,ru;q=0.9', 'accept-encoding': 'identity' };
   for (const k in req.headers) if (k.indexOf('x-proxy-') === 0 && !BAD_HDR.test(k.slice(8))) h[k.slice(8)] = req.headers[k];
+  // ref=<encodeURIComponent(referer)>: Referer для <img>, где заголовки не поставить. Должен стоять ПЕРЕД url=
+  const rm = /(?:^|&)ref=([^&]*)/.exec(qs);
+  let refQ = ''; try { refQ = rm ? decodeURIComponent(rm[1]) : ''; } catch (e) { }
+  if (!h['referer'] && refQ && /^https:\/\//.test(refQ)) h['referer'] = refQ;
   if (!h['referer']) h['referer'] = new URL(target).origin + '/';
+  const raw = IMG_HOST.test(new URL(target).hostname);
   const retries = Math.min(parseInt(req.headers['x-retry'] || '0', 10) || 0, 4);
 
-  if (active >= MAX_ACTIVE) { res.writeHead(429, ch); return res.end('too many requests'); }
-  active++;
+  if (raw ? activeImg >= MAX_ACTIVE_IMG : active >= MAX_ACTIVE) { res.writeHead(429, ch); return res.end('too many requests'); }
+  if (raw) activeImg++; else active++;
   let released = false;
-  const release = () => { if (!released) { released = true; active--; } };
+  const release = () => { if (!released) { released = true; if (raw) activeImg--; else active--; } };
   res.on('close', release);
   let i = 0, tries = 0;
   const attempt = () => {
@@ -91,11 +98,14 @@ http.createServer((req, res) => {
     get(target, h, 0, (err, r, body) => {
       if (!err && RETRY.indexOf(r.statusCode) < 0) {
         const out = { 'content-type': r.headers['content-type'] || 'text/html; charset=utf-8' };
+        if (raw && r.statusCode < 400) out['cache-control'] = 'public, max-age=3600';
         for (const k in ch) out[k] = ch[k];
         res.writeHead(r.statusCode, out);
         return res.end(body);
       }
       if (i++ < retries) return setTimeout(attempt, 150 * i);
+      // картинкам нужен настоящий код ошибки, иначе <img> получит 200 с текстом и не сработает onerror
+      if (raw) { res.writeHead(err ? 502 : r.statusCode, ch); return res.end(); }
       // как воркер: при полном провале отдаём 200 с диагнозом, иначе клиент Lampa теряет тело ошибки
       const diag = err ? 'XH-PROXY-FAIL error=' + err.message + ' tries=' + tries
         : 'XH-PROXY-FAIL status=' + r.statusCode + ' tries=' + tries + ' server=' + (r.headers.server || '?') + ' body=' + body.toString('utf8').replace(/\s+/g, ' ').slice(0, 300);
